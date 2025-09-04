@@ -40,6 +40,8 @@ char* getTempPath();
 int   getTemperature();
 int   getVolume();
 int   getVolumeMuteStatus(); // New function prototype for mute status
+char* getBrightnessPath(const char* filename);
+int   getBrightness();
 void  setStatus(Display *dpy, char *str);
 int   getWifiPercent();
 
@@ -64,7 +66,7 @@ main(void)
 
   int cpu_percent[CPU_NBR];
   char *datetime;
-  int temp, vol, wifi;
+  int temp, vol, wifi, brightness;
   int is_muted; // New variable for mute status
   char *cpu_bar[CPU_NBR];
 
@@ -95,6 +97,7 @@ main(void)
       getBatteryBar(bat0, 256, 30, 11);
       vol = getVolume();
       is_muted = getVolumeMuteStatus(); // Get the mute status
+      brightness = getBrightness();
       getCpuUsage(cpu_percent);
       wifi = getWifiPercent();
       for(int i = 0; i < CPU_NBR; ++i)
@@ -103,14 +106,15 @@ main(void)
         cpu_bar[i] = vBar(cpu_percent[i], 2, 13, cpu_color, "#444444");
       }
 
-      // Modify the status string format to include the mute indicator
+      // Modify the status string format to include the mute and brightness indicators
       int ret = snprintf(
                 status,
                 MSIZE,
-                "^c%s^ [VOL %d%%%s] [CPU^f1^%s^f4^%s^f4^%s^f4^%s^f3^^c%s^] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d°C] %s^c%s^ %s ",
+                "^c%s^ [VOL %d%%%s] [BRIGHT %d%%] [CPU^f1^%s^f4^%s^f4^%s^f4^%s^f3^^c%s^] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d°C] %s^c%s^ %s ",
                 fg_color,
                 vol,
                 is_muted ? " M" : "", // Add " M" if muted, otherwise an empty string
+                brightness,
                 cpu_bar[0],
                 cpu_bar[1],
                 cpu_bar[2],
@@ -537,6 +541,80 @@ getWifiPercent()
   return percent;
 }
 
+char* getBrightnessPath(const char* filename) {
+    DIR *dir;
+    struct dirent *entry;
+    char *path = NULL;
+    char path_buf[256];
+
+    dir = opendir("/sys/class/backlight");
+    if (dir == NULL) {
+        perror("opendir");
+        return NULL;
+    }
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        snprintf(path_buf, sizeof(path_buf), "/sys/class/backlight/%s/%s", entry->d_name, filename);
+        if (access(path_buf, F_OK) != -1) {
+            path = strdup(path_buf);
+            break;
+        }
+    }
+
+    closedir(dir);
+    return path;
+}
+
+int
+getBrightness()
+{
+  int brightness = -1;
+  int max_brightness = -1;
+
+  char* brightness_path = getBrightnessPath("brightness");
+  char* max_brightness_path = getBrightnessPath("max_brightness");
+
+  if (brightness_path == NULL || max_brightness_path == NULL) {
+      fprintf(stderr, "Error: Could not find brightness paths.\n");
+      if (brightness_path) free(brightness_path);
+      if (max_brightness_path) free(max_brightness_path);
+      return -1;
+  }
+
+  FILE *fd_bright = fopen(brightness_path, "r");
+  if(fd_bright == NULL)
+    {
+      fprintf(stderr, "Error opening %s\n", brightness_path);
+      free(brightness_path);
+      free(max_brightness_path);
+      return -1;
+    }
+  fscanf(fd_bright, "%d", &brightness);
+  fclose(fd_bright);
+
+  FILE *fd_max = fopen(max_brightness_path, "r");
+  if(fd_max == NULL)
+    {
+      fprintf(stderr, "Error opening %s\n", max_brightness_path);
+      free(brightness_path);
+      free(max_brightness_path);
+      return -1;
+    }
+  fscanf(fd_max, "%d", &max_brightness);
+  fclose(fd_max);
+
+  free(brightness_path);
+  free(max_brightness_path);
+
+  if (max_brightness > 0) {
+      return (int)(((float)brightness / (float)max_brightness) * 100);
+  }
+
+  return -1;
+}
 
 int
 getVolume()
@@ -617,3 +695,4 @@ getVolumeMuteStatus()
   snd_mixer_close(handle);
   return is_muted;
 }
+

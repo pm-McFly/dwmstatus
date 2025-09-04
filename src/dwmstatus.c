@@ -17,14 +17,8 @@
 #include <dirent.h>
 #include <string.h>
 
-/* Alsa */
 #include <alsa/asoundlib.h>
-#include <alsa/mixer.h>
-/* Oss (not working, using popen + ossmix)
-#include <linux/soundcard.h>
-*/
 
-#define CPU_NBR 4
 #define BAR_HEIGHT 15
 
 #define MEMINFO_FILE "/proc/meminfo"
@@ -33,13 +27,14 @@ char *getBatteryPath(const char* filename);
 int   getBattery();
 int   getBatteryStatus();
 int   getMemPercent();
-void  getCpuUsage(int *cpu_percent);
+int   getCpuCount();
+int   getCpuUsage();
 char* getDateTime();
 float getFreq(char *file);
 char* getTempPath();
 int   getTemperature();
 int   getVolume();
-int   getVolumeMuteStatus(); // New function prototype for mute status
+int   getVolumeMuteStatus();
 char* getBrightnessPath(const char* filename);
 int   getBrightness();
 void  setStatus(Display *dpy, char *str);
@@ -60,21 +55,19 @@ void percentColorGeneric(char* string, int percent, int invert);
 int
 main(void)
 {
-  const int MSIZE = 1024;
+  const int MSIZE = 2048;
   Display *dpy;
   char *status;
 
-  int cpu_percent[CPU_NBR];
   char *datetime;
   int temp, vol, wifi, brightness;
-  int is_muted; // New variable for mute status
-  char *cpu_bar[CPU_NBR];
-
+  int is_muted;
+  
   int mem_percent;
   char *mem_bar;
+  int cpu_percent;
 
   char *fg_color = "#EEEEEE";
-  char cpu_color[8];
 
   char bat0[256];
 
@@ -96,30 +89,20 @@ main(void)
       datetime = getDateTime();
       getBatteryBar(bat0, 256, 30, 11);
       vol = getVolume();
-      is_muted = getVolumeMuteStatus(); // Get the mute status
+      is_muted = getVolumeMuteStatus();
       brightness = getBrightness();
-      getCpuUsage(cpu_percent);
+      cpu_percent = getCpuUsage();
       wifi = getWifiPercent();
-      for(int i = 0; i < CPU_NBR; ++i)
-      {
-        percentColorGeneric(cpu_color, cpu_percent[i], 1);
-        cpu_bar[i] = vBar(cpu_percent[i], 2, 13, cpu_color, "#444444");
-      }
-
-      // Modify the status string format to include the mute and brightness indicators
+      
       int ret = snprintf(
                 status,
                 MSIZE,
-                "^c%s^ [VOL %d%%%s] [BRIGHT %d%%] [CPU^f1^%s^f4^%s^f4^%s^f4^%s^f3^^c%s^] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d°C] %s^c%s^ %s ",
+                "^c%s^ [VOL %d%%%s] [BRIGHT %d%%] [CPU %d%%] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d°C] %s^c%s^ %s ",
                 fg_color,
                 vol,
-                is_muted ? " M" : "", // Add " M" if muted, otherwise an empty string
+                is_muted ? " M" : "",
                 brightness,
-                cpu_bar[0],
-                cpu_bar[1],
-                cpu_bar[2],
-                cpu_bar[3],
-                fg_color,
+                cpu_percent,
                 mem_bar,
                 fg_color,
                 wifi,
@@ -130,21 +113,16 @@ main(void)
       fprintf(stderr, "error: buffer too small %d/%d\n", MSIZE, ret);
 
       free(datetime);
-      for(int i = 0; i < CPU_NBR; ++i)
-        free(cpu_bar[i]);
-
       free(mem_bar);
 
       setStatus(dpy, status);
       sleep(1);
     }
-
-  /* USELESS
+    
   free(status);
   XCloseDisplay(dpy);
 
-  return EXIT_SUCESS;
-  */
+  return EXIT_SUCCESS;
 }
 
 /* *******************************************************************
@@ -365,59 +343,88 @@ getMemPercent()
   return ((float)(mem_total-mem_available)/(float)mem_total) * 100;
 }
 
+int getCpuCount() {
+    FILE *f;
+    char line[128];
+    int count = 0;
 
-void
-getCpuUsage(int* cpu_percent)
+    f = fopen("/proc/stat", "r");
+    if (f == NULL) {
+        return 0;
+    }
+
+    // Skip the first line (aggregate CPU usage)
+    fgets(line, sizeof(line), f);
+
+    // Count the lines that start with "cpu"
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (strncmp(line, "cpu", 3) == 0) {
+            count++;
+        } else {
+            break;
+        }
+    }
+    
+    fclose(f);
+    return count;
+}
+
+
+int
+getCpuUsage()
 {
   size_t len = 0;
   char *line = NULL;
-  int i;
   long int idle_time, other_time;
   char cpu_name[8];
+  int cpu_percent;
 
-  static int new_cpu_usage[CPU_NBR][4];
-  static int old_cpu_usage[CPU_NBR][4];
-
+  static long int new_cpu_usage[4];
+  static long int old_cpu_usage[4];
+  
   FILE *f;
   if(NULL == (f = fopen("/proc/stat", "r")))
-    return;
+    return -1;
+    
+  if (getline(&line, &len, f) == -1) {
+      if(line) free(line);
+      fclose(f);
+      return -1;
+  }
+      
+  sscanf(
+         line,
+         "%s %ld %ld %ld %ld",
+         cpu_name,
+         &new_cpu_usage[0],
+         &new_cpu_usage[1],
+         &new_cpu_usage[2],
+         &new_cpu_usage[3]
+         );
 
-  for(i = 0; i < CPU_NBR; ++i)
+  if(line != NULL)
     {
-      getline(&line,&len,f);
-      sscanf(
-             line,
-             "%s %d %d %d %d",
-             cpu_name,
-             &new_cpu_usage[i][0],
-             &new_cpu_usage[i][1],
-             &new_cpu_usage[i][2],
-             &new_cpu_usage[i][3]
-             );
-
-      if(line != NULL)
-        {
-          free(line);
-          line = NULL;
-        }
-
-      idle_time = new_cpu_usage[i][3] - old_cpu_usage[i][3];
-      other_time = new_cpu_usage[i][0] - old_cpu_usage[i][0]
-        + new_cpu_usage[i][1] - old_cpu_usage[i][1]
-        + new_cpu_usage[i][2] - old_cpu_usage[i][2];
-
-      if(idle_time + other_time != 0)
-        cpu_percent[i] = (other_time*100)/(idle_time + other_time);
-      else
-        cpu_percent[i] = 0;
-
-      old_cpu_usage[i][0] = new_cpu_usage[i][0];
-      old_cpu_usage[i][1] = new_cpu_usage[i][1];
-      old_cpu_usage[i][2] = new_cpu_usage[i][2];
-      old_cpu_usage[i][3] = new_cpu_usage[i][3];
+      free(line);
+      line = NULL;
     }
 
-    fclose(f);
+  idle_time = new_cpu_usage[3] - old_cpu_usage[3];
+  other_time = new_cpu_usage[0] - old_cpu_usage[0]
+    + new_cpu_usage[1] - old_cpu_usage[1]
+    + new_cpu_usage[2] - old_cpu_usage[2];
+
+  if(idle_time + other_time != 0)
+    cpu_percent = (other_time*100)/(idle_time + other_time);
+  else
+    cpu_percent = 0;
+
+  old_cpu_usage[0] = new_cpu_usage[0];
+  old_cpu_usage[1] = new_cpu_usage[1];
+  old_cpu_usage[2] = new_cpu_usage[2];
+  old_cpu_usage[3] = new_cpu_usage[3];
+
+  fclose(f);
+  return cpu_percent;
 }
 
 float
@@ -619,80 +626,58 @@ getBrightness()
 int
 getVolume()
 {
-  const char* MIXER = "Master";
-  float vol = 0;
-  long pmin, pmax, pvol;
-
-  /* Alsa {{{ */
+  long volume;
+  long min, max;
   snd_mixer_t *handle;
   snd_mixer_selem_id_t *sid;
-  snd_mixer_elem_t *elem;
+  snd_mixer_elem_t* elem;
+
+  snd_mixer_open(&handle, 0);
+  snd_mixer_attach(handle, "default");
+  snd_mixer_selem_register(handle, NULL, NULL);
+  snd_mixer_load(handle);
+
   snd_mixer_selem_id_alloca(&sid);
+  snd_mixer_selem_id_set_index(sid, 0);
+  snd_mixer_selem_id_set_name(sid, "Master");
+  elem = snd_mixer_find_selem(handle, sid);
 
-  if(snd_mixer_open(&handle, 0) < 0)
-    return 0;
+  if (!elem) {
+    snd_mixer_close(handle);
+    return -1;
+  }
 
-  if(snd_mixer_attach(handle, "default") < 0
-       || snd_mixer_selem_register(handle, NULL, NULL) < 0
-       || snd_mixer_load(handle) > 0)
-    {
-      snd_mixer_close(handle);
-      return 0;
-    }
-
-  for(elem = snd_mixer_first_elem(handle); elem; elem = snd_mixer_elem_next(elem))
-    {
-      snd_mixer_selem_get_id(elem, sid);
-      if(!strcmp(snd_mixer_selem_id_get_name(sid), MIXER))
-        {
-          snd_mixer_selem_get_playback_volume_range(elem, &pmin, &pmax);
-          snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_MONO, &pvol);
-          vol = ((float)pvol / (float)(pmax - pmin)) * 100;
-        }
-    }
+  snd_mixer_selem_get_playback_volume_range(elem, &min, &max);
+  snd_mixer_selem_get_playback_volume(elem, 0, &volume);
 
   snd_mixer_close(handle);
-
-  return vol;
+  return (int) (volume * 100.0 / max);
 }
 
-/**
- * Returns 1 if the master volume is muted, 0 otherwise.
- */
 int
 getVolumeMuteStatus()
 {
-  const char* MIXER = "Master";
-  int is_muted = 0;
   snd_mixer_t *handle;
   snd_mixer_selem_id_t *sid;
-  snd_mixer_elem_t *elem;
+  snd_mixer_elem_t* elem;
+  int is_muted;
+
+  snd_mixer_open(&handle, 0);
+  snd_mixer_attach(handle, "default");
+  snd_mixer_selem_register(handle, NULL, NULL);
+  snd_mixer_load(handle);
+
   snd_mixer_selem_id_alloca(&sid);
+  snd_mixer_selem_id_set_index(sid, 0);
+  snd_mixer_selem_id_set_name(sid, "Master");
+  elem = snd_mixer_find_selem(handle, sid);
 
-  if(snd_mixer_open(&handle, 0) < 0)
+  if (!elem) {
+    snd_mixer_close(handle);
     return 0;
+  }
 
-  if(snd_mixer_attach(handle, "default") < 0
-       || snd_mixer_selem_register(handle, NULL, NULL) < 0
-       || snd_mixer_load(handle) > 0)
-    {
-      snd_mixer_close(handle);
-      return 0;
-    }
-
-  for(elem = snd_mixer_first_elem(handle); elem; elem = snd_mixer_elem_next(elem))
-    {
-      snd_mixer_selem_get_id(elem, sid);
-      if(!strcmp(snd_mixer_selem_id_get_name(sid), MIXER))
-        {
-          int mute_status;
-          snd_mixer_selem_get_playback_switch(elem, SND_MIXER_SCHN_MONO, &mute_status);
-          is_muted = !mute_status;
-          break; // Found the master mixer, no need to continue
-        }
-    }
-
+  snd_mixer_selem_get_playback_switch(elem, 0, &is_muted);
   snd_mixer_close(handle);
-  return is_muted;
+  return !is_muted;
 }
-

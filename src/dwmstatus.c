@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include <time.h>
 #include <X11/Xlib.h>
+#include <dirent.h>
+#include <string.h>
 
 /* Alsa */
 #include <alsa/asoundlib.h>
@@ -24,13 +26,11 @@
 
 #define CPU_NBR 4
 #define BAR_HEIGHT 15
-#define BAT_NOW_FILE "/sys/class/power_supply/BAT0/charge_now"
-#define BAT_FULL_FILE "/sys/class/power_supply/BAT0/charge_full"
-#define BAT_STATUS_FILE "/sys/class/power_supply/BAT0/status"
 
 #define TEMP_SENSOR_FILE "/sys/class/hwmon/hwmon1/temp1_input"
 #define MEMINFO_FILE "/proc/meminfo"
 
+char *getBatteryPath(const char* filename);
 int   getBattery();
 int   getBatteryStatus();
 int   getMemPercent();
@@ -65,7 +65,7 @@ main(void)
   int cpu_percent[CPU_NBR];
   char *datetime;
   int temp, vol, wifi;
-  int is_muted;
+  int is_muted; // New variable for mute status
   char *cpu_bar[CPU_NBR];
 
   int mem_percent;
@@ -224,6 +224,34 @@ void percentColor(char* string, int percent)
   percentColorGeneric(string, percent, 0);
 }
 
+// New function to get the battery path dynamically
+char *getBatteryPath(const char* filename) {
+    DIR *dir;
+    struct dirent *entry;
+    char *path = NULL;
+
+    dir = opendir("/sys/class/power_supply");
+    if (dir == NULL) {
+        perror("opendir");
+        return NULL;
+    }
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (strstr(entry->d_name, "BAT")) {
+            size_t len = strlen("/sys/class/power_supply/") + strlen(entry->d_name) + strlen(filename) + 2;
+            path = (char*)malloc(len);
+            if (path) {
+                snprintf(path, len, "/sys/class/power_supply/%s/%s", entry->d_name, filename);
+                closedir(dir);
+                return path;
+            }
+        }
+    }
+
+    closedir(dir);
+    return NULL;
+}
+
 int getBatteryBar(char *string, size_t size, int w, int h)
 {
   int percent = getBattery();
@@ -249,11 +277,23 @@ getBattery()
 {
   FILE *fd;
   int energy_now;
+  char *bat_now_file = getBatteryPath("charge_now");
 
   static int energy_full = -1;
+  static char *bat_full_file = NULL;
+
+  if (bat_full_file == NULL) {
+      bat_full_file = getBatteryPath("charge_full");
+      if (bat_full_file == NULL) {
+          fprintf(stderr, "Error: Could not find battery full path.\n");
+          if (bat_now_file) free(bat_now_file);
+          return -1;
+      }
+  }
+
   if(energy_full == -1)
     {
-      fd = fopen(BAT_FULL_FILE, "r");
+      fd = fopen(bat_full_file, "r");
       if(fd == NULL) {
         fprintf(stderr, "Error opening energy_full.\n");
         return -1;
@@ -262,14 +302,16 @@ getBattery()
       fclose(fd);
     }
 
-  fd = fopen(BAT_NOW_FILE, "r");
+  fd = fopen(bat_now_file, "r");
   if(fd == NULL) {
     fprintf(stderr, "Error opening energy_now.\n");
+    if (bat_now_file) free(bat_now_file);
     return -1;
   }
   fscanf(fd, "%d", &energy_now);
   fclose(fd);
 
+  if (bat_now_file) free(bat_now_file);
   return ((float)energy_now  / (float)energy_full) * 100;
 }
 
@@ -282,12 +324,21 @@ getBatteryStatus()
 {
   FILE *fd;
   char first_letter;
+  char *bat_status_file = getBatteryPath("status");
 
-  if( NULL == (fd = fopen(BAT_STATUS_FILE, "r")))
+  if (bat_status_file == NULL) {
+      fprintf(stderr, "Error: Could not find battery status path.\n");
+      return -1;
+  }
+
+  if( NULL == (fd = fopen(bat_status_file, "r"))) {
+    if (bat_status_file) free(bat_status_file);
     return -1;
+  }
 
   fread(&first_letter, sizeof(char), 1, fd);
   fclose(fd);
+  if (bat_status_file) free(bat_status_file);
 
   if(first_letter == 'D')
     return 0;

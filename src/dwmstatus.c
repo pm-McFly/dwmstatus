@@ -1,6 +1,6 @@
 /** ********************************************************************
- * DWM STATUS by <clement@6pi.fr>
- * 
+ * DWM STATUS by <clement@6pi.fr> UPDATED by <paq.marty@gmail.com>
+ *
  * Compile with:
  * gcc -Wall -pedantic -std=c99 -lX11 -lasound dwmstatus.c
  * 

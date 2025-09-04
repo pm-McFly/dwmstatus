@@ -27,7 +27,6 @@
 #define CPU_NBR 4
 #define BAR_HEIGHT 15
 
-#define TEMP_SENSOR_FILE "/sys/class/hwmon/hwmon1/temp1_input"
 #define MEMINFO_FILE "/proc/meminfo"
 
 char *getBatteryPath(const char* filename);
@@ -37,6 +36,7 @@ int   getMemPercent();
 void  getCpuUsage(int *cpu_percent);
 char* getDateTime();
 float getFreq(char *file);
+char* getTempPath();
 int   getTemperature();
 int   getVolume();
 int   getVolumeMuteStatus(); // New function prototype for mute status
@@ -76,8 +76,6 @@ main(void)
 
   char bat0[256];
 
-  const char CELSIUS_CHAR = (char)176;
-
   if (!(dpy = XOpenDisplay(NULL))) {
     fprintf(stderr, "Cannot open display.\n");
     return EXIT_FAILURE;
@@ -109,7 +107,7 @@ main(void)
       int ret = snprintf(
                 status,
                 MSIZE,
-                "^c%s^ [VOL %d%%%s] [CPU^f1^%s^f4^%s^f4^%s^f4^%s^f3^^c%s^] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d%cC] %s^c%s^ %s ",
+                "^c%s^ [VOL %d%%%s] [CPU^f1^%s^f4^%s^f4^%s^f4^%s^f3^^c%s^] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d°C] %s^c%s^ %s ",
                 fg_color,
                 vol,
                 is_muted ? " M" : "", // Add " M" if muted, otherwise an empty string
@@ -121,7 +119,7 @@ main(void)
                 mem_bar,
                 fg_color,
                 wifi,
-                temp, CELSIUS_CHAR,
+                temp,
                 bat0, fg_color, datetime
                 );
       if(ret >= MSIZE)
@@ -471,18 +469,53 @@ getDateTime()
   return buf;
 }
 
+char* getTempPath() {
+    DIR *dir;
+    struct dirent *entry;
+    char *path = NULL;
+    char path_buf[256];
+
+    dir = opendir("/sys/class/hwmon");
+    if (dir == NULL) {
+        perror("opendir");
+        return NULL;
+    }
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        snprintf(path_buf, sizeof(path_buf), "/sys/class/hwmon/%s/temp1_input", entry->d_name);
+        if (access(path_buf, F_OK) != -1) {
+            path = strdup(path_buf);
+            break;
+        }
+    }
+
+    closedir(dir);
+    return path;
+}
+
 int
 getTemperature()
 {
   int temp;
-  FILE *fd = fopen(TEMP_SENSOR_FILE, "r");
+  char* temp_path = getTempPath();
+  if (temp_path == NULL) {
+    fprintf(stderr, "Error: Could not find temperature path.\n");
+    return -1;
+  }
+  
+  FILE *fd = fopen(temp_path, "r");
   if(fd == NULL)
     {
-      fprintf(stderr, "Error opening temp1_input.\n");
+      fprintf(stderr, "Error opening %s\n", temp_path);
+      free(temp_path);
       return -1;
     }
   fscanf(fd, "%d", &temp);
   fclose(fd);
+  free(temp_path);
 
   return temp / 1000;
 }

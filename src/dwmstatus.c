@@ -2,7 +2,7 @@
  * DWM STATUS by <clement@6pi.fr>
  *
  * Compile with:
- * gcc -Wall -pedantic -std=c99 -lX11 -lasound dwmstatus.c
+ * gcc -Wall -pedantic -std=c99 -lX11 -lpipewire-0.3 dwmstatus.c
  *
  **/
 
@@ -17,17 +17,25 @@
 #include <dirent.h>
 #include <string.h>
 
-/* Alsa */
-#include <alsa/asoundlib.h>
-#include <alsa/mixer.h>
-/* Oss (not working, using popen + ossmix)
-#include <linux/soundcard.h>
-*/
+#include <pipewire/pipewire.h>
+#include <spa/pod/pod.h>
 
 #define CPU_NBR 4
 #define BAR_HEIGHT 15
 
 #define MEMINFO_FILE "/proc/meminfo"
+
+// PipeWire global state
+static struct {
+    struct pw_main_loop *loop;
+    struct pw_context *context;
+    struct pw_core *core;
+    struct pw_registry *registry;
+    struct pw_proxy *default_sink;
+    uint32_t default_sink_id;
+    int volume;
+    int is_muted;
+} pw_state = { 0 };
 
 char *getBatteryPath(const char* filename);
 int   getBattery();
@@ -38,8 +46,8 @@ char* getDateTime();
 float getFreq(char *file);
 char* getTempPath();
 int   getTemperature();
-int   getVolume();
-int   getVolumeMuteStatus(); // New function prototype for mute status
+void  getVolumePipeWireLibrary();
+void  initPipeWire();
 char* getBrightnessPath(const char* filename);
 int   getBrightness();
 void  setStatus(Display *dpy, char *str);
@@ -66,8 +74,7 @@ main(void)
 
   int cpu_percent[CPU_NBR];
   char *datetime;
-  int temp, vol, wifi, brightness;
-  int is_muted; // New variable for mute status
+  int temp, wifi, brightness;
   char *cpu_bar[CPU_NBR];
 
   int mem_percent;
@@ -83,6 +90,9 @@ main(void)
     return EXIT_FAILURE;
   }
 
+  // Initialize PipeWire
+  initPipeWire();
+
   status = (char*) malloc(sizeof(char)*MSIZE);
   if(!status)
     return EXIT_FAILURE;
@@ -95,8 +105,7 @@ main(void)
       temp = getTemperature();
       datetime = getDateTime();
       getBatteryBar(bat0, 256, 30, 11);
-      vol = getVolume();
-      is_muted = getVolumeMuteStatus(); // Get the mute status
+      getVolumePipeWireLibrary(); // Get volume and mute status from PipeWire library
       brightness = getBrightness();
       getCpuUsage(cpu_percent);
       wifi = getWifiPercent();
@@ -112,8 +121,8 @@ main(void)
                 MSIZE,
                 "^c%s^ [VOL %d%%%s] [BRIGHT %d%%] [CPU^f1^%s^f4^%s^f4^%s^f4^%s^f3^^c%s^] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d°C] %s^c%s^ %s ",
                 fg_color,
-                vol,
-                is_muted ? " M" : "", // Add " M" if muted, otherwise an empty string
+                pw_state.volume,
+                pw_state.is_muted ? " M" : "", // Add " M" if muted, otherwise an empty string
                 brightness,
                 cpu_bar[0],
                 cpu_bar[1],
@@ -616,83 +625,107 @@ getBrightness()
   return -1;
 }
 
-int
-getVolume()
-{
-  const char* MIXER = "Master";
-  float vol = 0;
-  long pmin, pmax, pvol;
-
-  /* Alsa {{{ */
-  snd_mixer_t *handle;
-  snd_mixer_selem_id_t *sid;
-  snd_mixer_elem_t *elem;
-  snd_mixer_selem_id_alloca(&sid);
-
-  if(snd_mixer_open(&handle, 0) < 0)
-    return 0;
-
-  if(snd_mixer_attach(handle, "default") < 0
-       || snd_mixer_selem_register(handle, NULL, NULL) < 0
-       || snd_mixer_load(handle) > 0)
-    {
-      snd_mixer_close(handle);
-      return 0;
+static void on_core_info(void *data, const struct pw_core_info *info) {
+    uint32_t default_sink_id = info->default_sink_id;
+    if (default_sink_id != 0) {
+        pw_state.default_sink_id = default_sink_id;
     }
+}
 
-  for(elem = snd_mixer_first_elem(handle); elem; elem = snd_mixer_elem_next(elem))
-    {
-      snd_mixer_selem_get_id(elem, sid);
-      if(!strcmp(snd_mixer_selem_id_get_name(sid), MIXER))
-        {
-          snd_mixer_selem_get_playback_volume_range(elem, &pmin, &pmax);
-          snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_MONO, &pvol);
-          vol = ((float)pvol / (float)(pmax - pmin)) * 100;
+static void on_object_added(void *data, uint32_t id, const struct pw_proxy *proxy) {
+    if (id == pw_state.default_sink_id) {
+        pw_state.default_sink = pw_proxy_ref(proxy);
+    }
+}
+
+static void on_object_removed(void *data, uint32_t id) {
+    if (id == pw_state.default_sink_id) {
+        pw_proxy_unref(pw_state.default_sink);
+        pw_state.default_sink = NULL;
+    }
+}
+
+static const struct pw_core_events core_events = {
+    PW_VERSION_CORE_EVENTS,
+    .info = on_core_info,
+};
+
+static const struct pw_registry_events registry_events = {
+    PW_VERSION_REGISTRY_EVENTS,
+    .global = on_object_added,
+    .global_remove = on_object_removed,
+};
+
+static void on_sink_info(void *data, const struct pw_node_info *info) {
+    const struct spa_pod *params;
+    struct spa_pod_object *props;
+    float volume;
+    bool mute;
+
+    if (!info || !info->props)
+        return;
+
+    params = spa_pod_find_prop(info->props, NULL, SPA_PROP_volume);
+    if (params) {
+        props = spa_pod_get_object(params);
+        if (spa_pod_object_get(props, SPA_PROP_volume, "f", &volume) >= 0) {
+            pw_state.volume = (int)(volume * 100);
         }
     }
 
-  snd_mixer_close(handle);
+    params = spa_pod_find_prop(info->props, NULL, SPA_PROP_mute);
+    if (params) {
+        props = spa_pod_get_object(params);
+        if (spa_pod_object_get(props, SPA_PROP_mute, "b", &mute) >= 0) {
+            pw_state.is_muted = mute;
+        }
+    }
+}
 
-  return vol;
+static const struct pw_node_events sink_events = {
+    PW_VERSION_NODE_EVENTS,
+    .info = on_sink_info,
+};
+
+void initPipeWire() {
+    pw_init(NULL, NULL);
+
+    pw_state.loop = pw_main_loop_new(NULL);
+    if (!pw_state.loop) {
+        fprintf(stderr, "Failed to create PipeWire main loop.\n");
+        return;
+    }
+
+    pw_state.context = pw_context_new(pw_state.loop, NULL, 0);
+    if (!pw_state.context) {
+        fprintf(stderr, "Failed to create PipeWire context.\n");
+        return;
+    }
+
+    pw_state.core = pw_context_connect(pw_state.context, NULL, 0);
+    if (!pw_state.core) {
+        fprintf(stderr, "Failed to connect to PipeWire core.\n");
+        return;
+    }
+
+    pw_core_add_listener(pw_state.core, &core_events, NULL);
+
+    pw_state.registry = pw_core_get_registry(pw_state.core, PW_VERSION_REGISTRY, 0);
+    pw_registry_add_listener(pw_state.registry, &registry_events, NULL);
+
+    pw_main_loop_run(pw_state.loop);
+    
+    if (pw_state.default_sink) {
+        pw_proxy_add_listener(pw_state.default_sink, &sink_events, NULL);
+    }
 }
 
 /**
- * Returns 1 if the master volume is muted, 0 otherwise.
+ * Updates the global volume and mute state from the PipeWire library.
  */
-int
-getVolumeMuteStatus()
+void getVolumePipeWireLibrary()
 {
-  const char* MIXER = "Master";
-  int is_muted = 0;
-  snd_mixer_t *handle;
-  snd_mixer_selem_id_t *sid;
-  snd_mixer_elem_t *elem;
-  snd_mixer_selem_id_alloca(&sid);
-
-  if(snd_mixer_open(&handle, 0) < 0)
-    return 0;
-
-  if(snd_mixer_attach(handle, "default") < 0
-       || snd_mixer_selem_register(handle, NULL, NULL) < 0
-       || snd_mixer_load(handle) > 0)
-    {
-      snd_mixer_close(handle);
-      return 0;
+    if (pw_state.loop) {
+        pw_main_loop_run(pw_state.loop);
     }
-
-  for(elem = snd_mixer_first_elem(handle); elem; elem = snd_mixer_elem_next(elem))
-    {
-      snd_mixer_selem_get_id(elem, sid);
-      if(!strcmp(snd_mixer_selem_id_get_name(sid), MIXER))
-        {
-          int mute_status;
-          snd_mixer_selem_get_playback_switch(elem, SND_MIXER_SCHN_MONO, &mute_status);
-          is_muted = !mute_status;
-          break; // Found the master mixer, no need to continue
-        }
-    }
-
-  snd_mixer_close(handle);
-  return is_muted;
 }
-

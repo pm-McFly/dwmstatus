@@ -1,6 +1,6 @@
 /** ********************************************************************
  * DWM STATUS by <clement@6pi.fr> UPDATED by <paq.marty@gmail.com>
- *
+*
  * Compile with:
  * gcc -Wall -pedantic -std=c99 -lX11 -lasound dwmstatus.c
  *
@@ -27,6 +27,7 @@ char *getBatteryPath(const char* filename);
 int   getBattery();
 int   getBatteryStatus();
 int   getMemPercent();
+int   getMemUsed();
 int   getCpuCount();
 int   getCpuUsage();
 char* getDateTime();
@@ -64,7 +65,7 @@ main(void)
   int is_muted;
   
   int mem_percent;
-  char *mem_bar;
+  int mem_used;
   int cpu_percent;
 
   char *fg_color = "#EEEEEE";
@@ -84,7 +85,7 @@ main(void)
     {
 
       mem_percent = getMemPercent();
-      mem_bar = hBar(mem_percent, 20, 9,  "#FF0000", "#444444");
+      mem_used = getMemUsed();
       temp = getTemperature();
       datetime = getDateTime();
       getBatteryBar(bat0, 256, 30, 11);
@@ -97,14 +98,14 @@ main(void)
       int ret = snprintf(
                 status,
                 MSIZE,
-                "^c%s^ [VOL %d%%%s] [BRIGHT %d%%] [CPU %d%%] [MEM^f1^%s^f20^^c%s^] [W %d] [TEMP %d°C] %s^c%s^ %s ",
+                "^c%s^ [VOL %d%%%s] [BRIGHT %d%%] [CPU %d%%] [MEM %d%% %dM] [W %d] [TEMP %d°C] %s^c%s^ %s ",
                 fg_color,
                 vol,
                 is_muted ? " M" : "",
                 brightness,
                 cpu_percent,
-                mem_bar,
-                fg_color,
+                mem_percent,
+                mem_used,
                 wifi,
                 temp,
                 bat0, fg_color, datetime
@@ -113,7 +114,6 @@ main(void)
       fprintf(stderr, "error: buffer too small %d/%d\n", MSIZE, ret);
 
       free(datetime);
-      free(mem_bar);
 
       setStatus(dpy, status);
       sleep(1);
@@ -341,6 +341,22 @@ getMemPercent()
   fscanf(fd, "MemTotal:%*[ ]%d kB\nMemFree:%*[ ]%d kB\nMemAvailable:%*[ ]%d", &mem_total, &mem_free, &mem_available);
   fclose (fd);
   return ((float)(mem_total-mem_available)/(float)mem_total) * 100;
+}
+
+int
+getMemUsed()
+{
+  FILE *fd;
+  int mem_total;
+  int mem_available;
+  fd = fopen(MEMINFO_FILE, "r");
+  if(fd == NULL) {
+    fprintf(stderr, "Error opening energy_full.\n");
+    return -1;
+  }
+  fscanf(fd, "MemTotal:%*[ ]%d kB\nMemFree:%*[ ]%*d kB\nMemAvailable:%*[ ]%d", &mem_total, &mem_available);
+  fclose (fd);
+  return (mem_total - mem_available) / 1024;
 }
 
 int getCpuCount() {
